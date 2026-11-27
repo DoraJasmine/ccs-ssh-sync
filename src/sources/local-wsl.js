@@ -593,6 +593,7 @@ module.exports = {
   listInstalledWslDistros,
   listRunningWslDistros,
   discoverWslHomes,
+  discoverToolFilesForHome,
   collectFromLocalOrWslSource,
   stageSqliteSnapshot,
 };

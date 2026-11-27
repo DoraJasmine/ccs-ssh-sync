@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+### 新增 (Added)
+- **一键自动识别与安装脚本**：新增 `install.cmd`、`install.ps1`、`scripts/install.js`、`src/auto-discover.js` 及 CLI 命令 `setup` / `discover` / `install --auto`。自动扫描本机 WSL 发行版及 `~/.ssh/config`（含 `Include` 与可选 `known_hosts`），并发验证 `BatchMode=yes` 免密连通性与远端 `python3`/`node` 运行时，自动跳过代码托管别名和回环 WSL 重复源，完成配置合入、开机自启与首次同步。
+
 ### 文档 (Documentation)
 - 重构 `README.md` 阅读结构（效果展示 → 核心功能 → 支持矩阵 → 快速开始 → 原理解析 → 文档与维护）。
 - 将实机多源合并效果截图纳入 [docs/assets/ccswitch-wsl-sync-preview.png](docs/assets/ccswitch-wsl-sync-preview.png)。

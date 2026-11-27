@@ -12,6 +12,7 @@ const { CcSwitchDb } = require("./ccswitch-db");
 const { getDaemonStatus, runDaemon } = require("./daemon");
 const { StateStore } = require("./state-store");
 const { runSyncPass } = require("./sync-engine");
+const { runAutoInstall } = require("./auto-discover");
 const {
   installAutoStart,
   isAutoStartInstalled,
@@ -77,6 +78,8 @@ Commands:
       Run foreground daemon or control background daemon
   install | uninstall
       Install or remove silent Windows logon auto-start + start/stop daemon
+  setup | discover
+      Auto-detect local WSL distros & ~/.ssh hosts (setup applies & installs autostart; discover is dry-run)
   backfill-costs
       Recalculate zero-cost remote_sync rows using cc-switch.db model_pricing
   reset [--source <id>] [--yes]
@@ -357,7 +360,40 @@ async function main() {
     }
 
     case "install": {
+      if (flags.auto) {
+        const res = await runAutoInstall({
+          dryRun: Boolean(flags["dry-run"]),
+          includeKnownHosts: Boolean(flags["include-known-hosts"]),
+          includeGit: Boolean(flags["include-git"]),
+          includeStoppedWsl: Boolean(flags["include-stopped"]),
+          addUnreachable: Boolean(flags["add-unreachable"]),
+          preferSshWsl: Boolean(flags["prefer-ssh-wsl"]),
+          skipSshProbe: Boolean(flags["skip-probe"]),
+          noAutostart: Boolean(flags["no-autostart"]),
+          noSync: Boolean(flags["no-sync"]),
+        });
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
       const res = installAutoStart();
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    case "setup":
+    case "discover": {
+      const dryRun = command === "discover" || Boolean(flags["dry-run"]);
+      const res = await runAutoInstall({
+        dryRun,
+        includeKnownHosts: Boolean(flags["include-known-hosts"]),
+        includeGit: Boolean(flags["include-git"]),
+        includeStoppedWsl: Boolean(flags["include-stopped"]),
+        addUnreachable: Boolean(flags["add-unreachable"]),
+        preferSshWsl: Boolean(flags["prefer-ssh-wsl"]),
+        skipSshProbe: Boolean(flags["skip-probe"]),
+        noAutostart: Boolean(flags["no-autostart"]),
+        noSync: Boolean(flags["no-sync"]),
+      });
       console.log(JSON.stringify(res, null, 2));
       return;
     }

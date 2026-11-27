@@ -83,48 +83,65 @@
   - 本机已配置密钥免密登录（支持 OpenSSH `BatchMode=yes` 与 `~/.ssh/config` 别名）。
   - 远端宿主具备 `python3`（推荐）或 `node`。
 
-### 3.2 获取与首次同步
+### 3.2 一键自动识别与安装（推荐）
+
+仓库内置了一键安装脚本，会自动发现**本机 WSL 发行版**以及 **`~/.ssh/config`（含 `Include`）中的 SSH 主机**：自动检测 `BatchMode=yes` 免密连通性与远端 `python3`/`node` 运行时，智能过滤 `github.com` 等代码托管别名并防止与本机 WSL 重复计费，随后自动配置并安装 Windows 开机静默自启 + 执行首次同步。
 
 ```powershell
 # 1. 克隆仓库（零第三方依赖，无需 npm install）
 git clone git@github.com:DoraJasmine/ccs-ssh-sync.git
 cd ccs-ssh-sync
 
-# 2. 手动触发首次同步（默认会自动发现运行中的本机 WSL）
+# 2. 预览本机自动发现到的 WSL 与 SSH 源（可选，Dry Run 不改磁盘）
+node scripts/install.js --dry-run
+
+# 3. 执行全自动发现、配置合入、安装自启并完成首次同步
+# Windows 下可直接在资源管理器双击 install.cmd，或在终端运行：
+.\install.cmd
+# 也可以直接运行 Node 脚本或 CLI：
+# node scripts/install.js
+# node src/cli.js setup
+```
+
+> 常用自动安装参数：
+> - `--include-known-hosts`：同时扫描 `~/.ssh/known_hosts` 中的明文历史主机并测试免密连通；
+> - `--add-unreachable`：将 `~/.ssh/config` 中暂不可连通的主机按 `enabled: false` 写入配置，密钥就绪后可直接 `enable`；
+> - `--prefer-ssh-wsl`：当 SSH 主机指向本机 WSL（如 `Host wsl`）时，优先走 SSH 并自动停用本地 WSL 源防双算。
+
+### 3.3 手动管理同步源（可选）
+
+如果后续需要手动增删 SSH 服务器、开关源或调整守护进程：
+
+```powershell
+# 手动触发一次增量同步
 node src/cli.js sync
 
-# 3. 添加 SSH 远端主机（Host 别名、user@host 均可）
+# 手动添加 SSH 远端主机（支持 ~/.ssh/config 别名或 user@host）
 node src/cli.js add-ssh gpu-server --user dora --port 22 --label "GPU-01"
 node src/cli.js sync --source gpu-server
 
-# 4. 查看守护进程状态、同步游标与各供应商入库汇总
+# 单独安装 Windows 静默开机自启守护进程
+node src/cli.js install
+
+# 查看守护进程状态、同步游标与各供应商入库汇总
 node src/cli.js status
 ```
 
-> **防重复提示**：如果本机 WSL 同时也配置了 `ssh wsl`（连接到同一个 WSL 用户家目录），建议禁用默认 `wsl` 源（`node src/cli.js disable wsl`）或禁用对应的 SSH 源，避免同一份日志被两条源分别计费。
-
-### 3.3 安装 Windows 静默开机自启（推荐）
-
-```powershell
-node src/cli.js install
-```
-
-执行该命令后会自动完成以下动作：
-1. 生成本机路径专用的 `scripts/launch-hidden.vbs`（已列入 `.gitignore`，不污染 Git 工作区）。
-2. 在注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 写入 `CCSwitchRemoteSync`，确保系统重启或 CC Switch 更新后后台同步自动拉起。
-3. 立即启动无窗口后台守护进程，默认每 **30 秒**增量同步一次（若单次同步因 `maxBytesPerTick` 存在未传完文件，会自动在 1.5 秒内连续追平）。
+`install` 会在项目内生成本机路径专用的 `scripts/launch-hidden.vbs`（已列入 `.gitignore`，不污染 Git 工作区），在注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 写入 `CCSwitchRemoteSync`，并在后台无窗口持续运行（默认每 **30 秒**增量同步一次；存在未传完分片时会自动在 1.5 秒内连续追平）。
 
 ### 3.4 常用 CLI 命令速查
 
 | 命令 | 说明 |
 | --- | --- |
+| `.\install.cmd` / `node scripts/install.js [--dry-run] [--include-known-hosts]` | 一键自动识别本机 WSL 与 `~/.ssh` 主机、写配置、装自启并执行首次同步 |
+| `node src/cli.js discover` / `setup` | CLI 预览发现结果（`discover`）或执行自动安装（`setup`） |
 | `node src/cli.js sync [--source <id>] [--force] [--include-stopped] [--json]` | 手动执行一次完整增量同步（存在 deferred 分片时自动多轮追平） |
 | `node src/cli.js add-ssh <host\|user@host> [options]` | 新增或更新 SSH 源（支持 `--id` `--label` `--user` `--port` `--key` `--tools` `--opt`） |
 | `node src/cli.js add-wsl [--id <id>] [--label <label>] [--distro <name>] [--user <u>] [--include-stopped]` | 新增或更新 WSL 自动发现源 |
 | `node src/cli.js add-dir <path> [--id <id>] [--label <label>]` | 新增自定义目录源 |
 | `node src/cli.js enable <id>` / `disable <id>` / `remove <id>` | 启用、禁用或移除指定同步源 |
 | `node src/cli.js list` / `status [--json]` | 查看已配置的同步源列表或运行总览统计 |
-| `node src/cli.js install` / `uninstall` | 安装或卸载 Windows 开机静默自启，并启停守护进程 |
+| `node src/cli.js install [--auto]` / `uninstall` | 安装或卸载 Windows 开机静默自启，并启停守护进程（`--auto` 附带自动发现） |
 | `node src/cli.js start` / `stop` / `restart` / `daemon` | 启停、重启后台进程或前台运行守护进程 |
 | `node src/cli.js backfill-costs` | 按当前 CC Switch `model_pricing` 重算历史 `$0` 记录 |
 | `node src/cli.js reset [--source <id>] --yes` | 先对 `cc-switch.db` 创建 `VACUUM INTO` 安全备份，再仅清理插件写入的 `remote_sync` 数据 |

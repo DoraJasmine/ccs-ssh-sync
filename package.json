@@ -11,6 +11,8 @@
     "node": ">=22.13"
   },
   "scripts": {
+    "setup": "node scripts/install.js",
+    "discover": "node scripts/install.js --dry-run",
     "sync": "node src/cli.js sync",
     "status": "node src/cli.js status",
     "daemon": "node src/cli.js daemon",

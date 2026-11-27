@@ -8,8 +8,13 @@
 
 ```text
 ccs-ssh-sync/
+├── install.cmd                 # Windows 双击 / 终端一键安装入口（无 PowerShell 执行策略限制）
+├── install.ps1                 # PowerShell 一键安装包装脚本
+├── scripts/
+│   └── install.js              # 一键自动发现 WSL / SSH、写入配置、装自启并首次同步脚本
 ├── src/
-│   ├── cli.js                  # 命令行入口（sync/status/add-*/install/reset 等）
+│   ├── auto-discover.js        # OpenSSH config/known_hosts 解析、BatchMode 连通性探测与 WSL 去重
+│   ├── cli.js                  # 命令行入口（sync/status/setup/discover/add-*/install/reset 等）
 │   ├── config.js               # 配置规范化、默认 WSL 源、标签模板与路径解析
 │   ├── daemon.js               # 常驻轮询调度器（PID 管理、信号处理、defer 快速追平）
 │   ├── windows-install.js      # Windows 隐藏 VBS 生成、HKCU Run 注册表自启与启停控制
