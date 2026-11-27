@@ -228,8 +228,8 @@ class CcSwitchDb {
   }
 
   /**
-   * Enrich previously imported remote_sync rows (e.g. Agy native model name
-   * or latency refinement) without recreating already-pruned rows.
+   * Enrich previously imported remote_sync rows (e.g. Agy native timing/model
+   * or Kimi/Claude timing & model refinement) without recreating already-pruned rows.
    */
   enrichExistingRequests(records) {
     if (!records || records.length === 0) return 0;
@@ -240,40 +240,69 @@ class CcSwitchDb {
            input_cost_usd = ?, output_cost_usd = ?, cache_read_cost_usd = ?,
            cache_creation_cost_usd = ?, total_cost_usd = ?,
            latency_ms = CASE WHEN ? > 0 THEN ? ELSE latency_ms END,
-           first_token_ms = COALESCE(?, first_token_ms)
-       WHERE request_id = ? AND data_source = ?
-         AND (model != ? OR input_tokens != ? OR output_tokens != ? OR cache_read_tokens != ? OR total_cost_usd != ?)`
+           first_token_ms = COALESCE(?, first_token_ms),
+           created_at = CASE WHEN ? > 0 THEN ? ELSE created_at END
+         WHERE request_id = ? AND data_source = ?
+         AND (
+           model IS NOT ?
+           OR request_model IS NOT ?
+           OR input_tokens != ?
+           OR output_tokens != ?
+           OR cache_read_tokens != ?
+           OR total_cost_usd != ?
+           OR (? > 0 AND latency_ms != ?)
+           OR (? IS NOT NULL AND first_token_ms IS NOT ?)
+           OR (? > 0 AND created_at != ?)
+         )`
     );
     let updated = 0;
     runWithBusyRetry(() => {
       this.db.exec("BEGIN IMMEDIATE");
       try {
         for (const r of records) {
+          const model = r.model || "unknown";
+          const reqModel = r.requestModel || model;
+          const inTok = Math.max(0, Math.trunc(r.inputTokens || 0));
+          const outTok = Math.max(0, Math.trunc(r.outputTokens || 0));
+          const crTok = Math.max(0, Math.trunc(r.cacheReadTokens || 0));
+          const ccTok = Math.max(0, Math.trunc(r.cacheCreationTokens || 0));
+          const totCost = r.totalCostUsd || "0";
           const latency = Math.max(0, Math.trunc(r.latencyMs || 0));
           const ttft = r.firstTokenMs != null ? Math.max(0, Math.trunc(r.firstTokenMs)) : null;
+          const created = Math.max(0, Math.trunc(r.createdAt || 0));
+
           const info = stmt.run(
-            r.model || "unknown",
-            r.requestModel || r.model || "unknown",
+            model,
+            reqModel,
             r.pricingModel ?? null,
-            Math.max(0, Math.trunc(r.inputTokens || 0)),
-            Math.max(0, Math.trunc(r.outputTokens || 0)),
-            Math.max(0, Math.trunc(r.cacheReadTokens || 0)),
-            Math.max(0, Math.trunc(r.cacheCreationTokens || 0)),
+            inTok,
+            outTok,
+            crTok,
+            ccTok,
             r.inputCostUsd || "0",
             r.outputCostUsd || "0",
             r.cacheReadCostUsd || "0",
             r.cacheCreationCostUsd || "0",
-            r.totalCostUsd || "0",
+            totCost,
             latency,
             latency,
             ttft,
+            created,
+            created,
             r.requestId,
             DATA_SOURCE_REMOTE,
-            r.model || "unknown",
-            Math.max(0, Math.trunc(r.inputTokens || 0)),
-            Math.max(0, Math.trunc(r.outputTokens || 0)),
-            Math.max(0, Math.trunc(r.cacheReadTokens || 0)),
-            r.totalCostUsd || "0"
+            model,
+            reqModel,
+            inTok,
+            outTok,
+            crTok,
+            totCost,
+            latency,
+            latency,
+            ttft,
+            ttft,
+            created,
+            created
           );
           updated += Number(info.changes || 0);
         }

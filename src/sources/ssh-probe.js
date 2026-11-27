@@ -58,15 +58,15 @@ function discover(home, env, toolsFilter) {
     const root = env.CLAUDE_CONFIG_DIR
       ? path.join(expandHome(env.CLAUDE_CONFIG_DIR, home), "projects")
       : path.join(home, ".claude", "projects");
-    for (const p of walkFiles(root, [".jsonl"], 4)) {
-      items.push(["claude", p, "delta"]);
+    for (const p of walkFiles(root, [".jsonl"], 6)) {
+      items.push(["claude", p, "delta", null]);
     }
   }
   if (allow("codex")) {
     const ch = envPath("CODEX_HOME", ".codex");
     for (const sub of ["sessions", "archived_sessions"]) {
       for (const p of walkFiles(path.join(ch, sub), [".jsonl", ".jsonl.zst", ".jsonl.zstd"], 5)) {
-        if (path.basename(p).startsWith("rollout-")) items.push(["codex", p, "full"]);
+        if (path.basename(p).startsWith("rollout-")) items.push(["codex", p, "full", null]);
       }
     }
   }
@@ -102,7 +102,7 @@ function discover(home, env, toolsFilter) {
           for (const ag of ags) {
             if (!ag.isDirectory()) continue;
             const wp = path.join(agRoot, ag.name, "wire.jsonl");
-            if (fs.existsSync(wp)) items.push(["kimi", wp, "full"]);
+            if (fs.existsSync(wp)) items.push(["kimi", wp, "full", null]);
           }
         }
       }
@@ -113,7 +113,7 @@ function discover(home, env, toolsFilter) {
     for (const p of walkFiles(path.join(dh, "sessions"), ["session.v4.jsonl.zstd", "session.v4.jsonl"], 3)) {
       const b = path.basename(p);
       if (b === "session.v4.jsonl.zstd" || b === "session.v4.jsonl") {
-        items.push(["dsh", p, "delta"]);
+        items.push(["dsh", p, "delta", null]);
       }
     }
   }
@@ -121,13 +121,13 @@ function discover(home, env, toolsFilter) {
     const root = env.PI_CODING_AGENT_DIR
       ? path.join(expandHome(env.PI_CODING_AGENT_DIR, home), "sessions")
       : path.join(home, ".omp", "agent", "sessions");
-    for (const p of walkFiles(root, [".jsonl"], 4)) items.push(["omp", p, "delta"]);
+    for (const p of walkFiles(root, [".jsonl"], 4)) items.push(["omp", p, "delta", null]);
   }
   if (allow("pi")) {
     const root = env.PI_CODING_AGENT_SESSION_DIR
       ? expandHome(env.PI_CODING_AGENT_SESSION_DIR, home)
       : path.join(home, ".pi", "agent", "sessions");
-    for (const p of walkFiles(root, [".jsonl"], 4)) items.push(["pi", p, "delta"]);
+    for (const p of walkFiles(root, [".jsonl"], 4)) items.push(["pi", p, "delta", null]);
   }
   if (allow("agy")) {
     const roots = env.ANTIGRAVITY_CLI_HOME
@@ -136,7 +136,20 @@ function discover(home, env, toolsFilter) {
           path.join(home, ".gemini", "antigravity-cli", "brain"),
           path.join(home, ".gemini", "antigravity", "brain"),
         ];
+    if (!env.ANTIGRAVITY_CLI_HOME) {
+      const t3Base = path.join(home, ".t3", "userdata", "providers", "antigravity");
+      try {
+        for (const inst of fs.readdirSync(t3Base, { withFileTypes: true })) {
+          if (inst.isDirectory()) {
+            roots.push(path.join(t3Base, inst.name, "antigravity-acp", "brain"));
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    }
     for (const ar of roots) {
+      const appRoot = path.dirname(ar);
       let sids = [];
       try {
         sids = fs.readdirSync(ar, { withFileTypes: true });
@@ -146,10 +159,11 @@ function discover(home, env, toolsFilter) {
       for (const sid of sids) {
         if (!sid.isDirectory()) continue;
         const sdir = path.join(ar, sid.name);
+        const convDb = path.join(appRoot, "conversations", `${sid.name}.db`);
         for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
           const tp = path.join(sdir, ".system_generated", "logs", name);
           if (fs.existsSync(tp)) {
-            items.push(["agy", tp, "delta"]);
+            items.push(["agy", tp, "delta", convDb]);
             break;
           }
         }
@@ -161,10 +175,12 @@ function discover(home, env, toolsFilter) {
         }
         for (const sub of subs) {
           if (!sub.isDirectory() || sub.name === ".system_generated") continue;
+          const subConvDb = path.join(appRoot, "conversations", `${sub.name}.db`);
+          const useConv = fs.existsSync(subConvDb) ? subConvDb : convDb;
           for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
             const tp = path.join(sdir, sub.name, ".system_generated", "logs", name);
             if (fs.existsSync(tp)) {
-              items.push(["agy", tp, "delta"]);
+              items.push(["agy", tp, "delta", useConv]);
               break;
             }
           }
@@ -174,13 +190,13 @@ function discover(home, env, toolsFilter) {
   }
   if (allow("zcode")) {
     const zp = path.join(envPath("ZCODE_HOME", ".zcode"), "cli", "db", "db.sqlite");
-    if (fs.existsSync(zp)) items.push(["zcode", zp, "sqlite"]);
+    if (fs.existsSync(zp)) items.push(["zcode", zp, "sqlite", null]);
   }
   if (allow("gemini")) {
     const root = path.join(envPath("GEMINI_CLI_HOME", ".gemini"), "tmp");
     for (const p of walkFiles(root, [".json", ".jsonl"], 3)) {
       if (path.basename(p).startsWith("session-") && path.basename(path.dirname(p)) === "chats") {
-        items.push(["gemini", p, "full"]);
+        items.push(["gemini", p, "full", null]);
       }
     }
   }
@@ -190,7 +206,7 @@ function discover(home, env, toolsFilter) {
       for (const d of fs.readdirSync(sdir, { withFileTypes: true })) {
         if (d.isDirectory()) {
           const ep = path.join(sdir, d.name, "events.jsonl");
-          if (fs.existsSync(ep)) items.push(["copilot", ep, "delta"]);
+          if (fs.existsSync(ep)) items.push(["copilot", ep, "delta", null]);
         }
       }
     } catch {
@@ -199,11 +215,11 @@ function discover(home, env, toolsFilter) {
   }
   if (allow("codebuddy")) {
     const root = path.join(envPath("CODEBUDDY_HOME", ".codebuddy"), "projects");
-    for (const p of walkFiles(root, [".jsonl"], 4)) items.push(["codebuddy", p, "delta"]);
+    for (const p of walkFiles(root, [".jsonl"], 4)) items.push(["codebuddy", p, "delta", null]);
   }
   if (allow("opencode")) {
     const op = path.join(envPath("OPENCODE_DATA_HOME", ".local/share/opencode"), "opencode.db");
-    if (fs.existsSync(op)) items.push(["opencode", op, "sqlite"]);
+    if (fs.existsSync(op)) items.push(["opencode", op, "sqlite", null]);
   }
   return items;
 }
@@ -252,7 +268,7 @@ function main() {
   const discovered = discover(home, env, toolsFilter);
 
   const changed = [];
-  for (const [tool, absPath, scanMode] of discovered) {
+  for (const [tool, absPath, scanMode, convDb] of discovered) {
     try {
       let { size, mtimeNs } = statInfo(absPath);
       if (scanMode === "sqlite") {
@@ -265,13 +281,55 @@ function main() {
           }
         }
       }
+      let nativeSig = "none";
+      let hasNativeDb = false;
+      if (tool === "agy" && convDb && fs.existsSync(convDb)) {
+        try {
+          const cs = statInfo(convDb);
+          let walPart = "0:0";
+          if (fs.existsSync(convDb + "-wal")) {
+            const ws = statInfo(convDb + "-wal");
+            walPart = `${ws.mtimeNs}:${ws.size}`;
+          }
+          nativeSig = `${cs.mtimeNs}:${cs.size}:${walPart}`;
+          hasNativeDb = true;
+        } catch {
+          /* ignore */
+        }
+      }
       let rel = path.relative(home, absPath).replace(/\\/g, "/");
       rel = rel.startsWith("..") ? `${tool}:${absPath}` : `${tool}/${rel}`;
       const c = force ? null : cursors[rel];
-      if (c && String(c.lastModifiedNs) === mtimeNs.toString() && Number(c.fileSize) === size) {
+      const upgradeNeeded = Boolean(
+        c &&
+          ((tool === "agy" && !c.hasSteps) ||
+            (tool === "kimi" && !c.hasKimiV2) ||
+            (tool === "claude" && !c.hasClaudeTimings))
+      );
+      const nativeChanged =
+        tool === "agy" && c && String(c.nativeSig || "none") !== nativeSig;
+      if (
+        c &&
+        !upgradeNeeded &&
+        !nativeChanged &&
+        String(c.lastModifiedNs) === mtimeNs.toString() &&
+        Number(c.fileSize) === size
+      ) {
         continue;
       }
-      changed.push({ mtimeNs, tool, rel, absPath, scanMode, size, c });
+      changed.push({
+        mtimeNs,
+        tool,
+        rel,
+        absPath,
+        scanMode,
+        size,
+        c,
+        upgradeNeeded,
+        nativeChanged,
+        convDb: hasNativeDb ? convDb : null,
+        nativeSig,
+      });
     } catch {
       /* ignore */
     }
@@ -311,11 +369,11 @@ function main() {
           mtimeNs: it.mtimeNs.toString(),
         });
       } else {
-        const prevOff = it.c ? Number(it.c.byteOffset || 0) : 0;
+        const prevOff = it.c && !it.upgradeNeeded ? Number(it.c.byteOffset || 0) : 0;
         const canDelta = it.scanMode === "delta" && prevOff > 0 && it.size >= prevOff;
         const baseOffset = canDelta ? prevOff : 0;
         const raw = readRange(it.absPath, baseOffset);
-        sentBytes += streamPayload(idx + 1, raw, {
+        const header = {
           tool: it.tool,
           rel: it.rel,
           abs: it.absPath,
@@ -324,7 +382,27 @@ function main() {
           baseOffset,
           size: it.size,
           mtimeNs: it.mtimeNs.toString(),
-        });
+          enrichExisting: Boolean(it.upgradeNeeded || it.nativeChanged || force),
+        };
+        if (it.tool === "agy") {
+          header.nativeSig = it.nativeSig;
+          if (it.convDb) {
+            const natBundle = {
+              main: fs.readFileSync(it.convDb).toString("base64"),
+              wal: fs.existsSync(it.convDb + "-wal")
+                ? fs.readFileSync(it.convDb + "-wal").toString("base64")
+                : null,
+              shm: fs.existsSync(it.convDb + "-shm")
+                ? fs.readFileSync(it.convDb + "-shm").toString("base64")
+                : null,
+            };
+            header.nativeGz = zlib
+              .gzipSync(Buffer.from(JSON.stringify(natBundle), "utf8"), { level: 6 })
+              .toString("base64");
+            header.nativeMode = "sqlite-bundle";
+          }
+        }
+        sentBytes += streamPayload(idx + 1, raw, header);
       }
       sentFiles += 1;
     } catch (err) {

@@ -7,6 +7,15 @@ const os = require("os");
 const path = require("path");
 const { TOOLS } = require("../tools");
 
+function parseJsonState(str) {
+  if (!str || typeof str !== "string" || !str.startsWith("{")) return null;
+  try {
+    return JSON.parse(str);
+  } catch {
+    return null;
+  }
+}
+
 async function mapLimit(items, limit, fn) {
   if (!items || items.length === 0) return [];
   const res = new Array(items.length);
@@ -153,7 +162,7 @@ async function discoverToolFilesForHome(homeRoot, enabledTools = null, env = {})
 
   if (allow("claude")) {
     const root = resolvedRoot(TOOLS.claude, ".claude/projects");
-    const files = await walkJsonlGeneric(root, { exts: [".jsonl"], maxDepth: 4 });
+    const files = await walkJsonlGeneric(root, { exts: [".jsonl"], maxDepth: 6 });
     for (const f of files) candidates.push({ tool: "claude", absPath: f });
   }
 
@@ -233,23 +242,36 @@ async function discoverToolFilesForHome(homeRoot, enabledTools = null, env = {})
   }
 
   if (allow("agy")) {
-    for (const relRoot of [
-      ".gemini/antigravity-cli/brain",
-      ".gemini/antigravity/brain",
-    ]) {
-      const root = path.join(homeRoot, relRoot);
+    const agyRoots = [
+      path.join(homeRoot, ".gemini", "antigravity-cli", "brain"),
+      path.join(homeRoot, ".gemini", "antigravity", "brain"),
+    ];
+    // Discover T3 Code isolated ACP profiles (`~/.t3/userdata/providers/antigravity/<inst>/antigravity-acp/brain`)
+    const t3AgBase = path.join(homeRoot, ".t3", "userdata", "providers", "antigravity");
+    try {
+      for (const inst of await fsp.readdir(t3AgBase, { withFileTypes: true })) {
+        if (inst.isDirectory()) {
+          agyRoots.push(path.join(t3AgBase, inst.name, "antigravity-acp", "brain"));
+        }
+      }
+    } catch {
+      /* no t3 */
+    }
+    for (const root of agyRoots) {
+      const appRoot = path.dirname(root);
       const sessEnts = await fsp.readdir(root, { withFileTypes: true }).catch(() => []);
       await mapLimit(
         sessEnts.filter((d) => d.isDirectory()),
         32,
         async (d) => {
           const sessDir = path.join(root, d.name);
+          const convDb = path.join(appRoot, "conversations", `${d.name}.db`);
           for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
             const p = path.join(sessDir, ".system_generated", "logs", name);
             try {
               const st = await fsp.stat(p, { bigint: true });
               if (st.isFile()) {
-                candidates.push({ tool: "agy", absPath: p, stat: st });
+                candidates.push({ tool: "agy", absPath: p, stat: st, nativeDbPath: convDb });
                 break;
               }
             } catch {
@@ -260,12 +282,18 @@ async function discoverToolFilesForHome(homeRoot, enabledTools = null, env = {})
           const sub = await fsp.readdir(sessDir, { withFileTypes: true }).catch(() => []);
           for (const s of sub) {
             if (!s.isDirectory() || s.name === ".system_generated") continue;
+            const subConvDb = path.join(appRoot, "conversations", `${s.name}.db`);
             for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
               const p = path.join(sessDir, s.name, ".system_generated", "logs", name);
               try {
                 const st = await fsp.stat(p, { bigint: true });
                 if (st.isFile()) {
-                  candidates.push({ tool: "agy", absPath: p, stat: st });
+                  candidates.push({
+                    tool: "agy",
+                    absPath: p,
+                    stat: st,
+                    nativeDbPath: fs.existsSync(subConvDb) ? subConvDb : convDb,
+                  });
                   break;
                 }
               } catch {
@@ -328,6 +356,23 @@ async function discoverToolFilesForHome(homeRoot, enabledTools = null, env = {})
   }
 
   return candidates;
+}
+
+async function statNativeDbSignature(nativeDbPath) {
+  if (!nativeDbPath) return { exists: false, sig: "none" };
+  const sigPart = async (p) => {
+    try {
+      const s = await fsp.stat(p, { bigint: true });
+      const mt = s.mtimeNs != null ? s.mtimeNs : Math.round(Number(s.mtimeMs) * 1e6);
+      return `${mt}:${s.size}`;
+    } catch {
+      return "0:0";
+    }
+  };
+  const mainSig = await sigPart(nativeDbPath);
+  if (mainSig === "0:0") return { exists: false, sig: "none" };
+  const walSig = await sigPart(nativeDbPath + "-wal");
+  return { exists: true, sig: `${mainSig}:${walSig}` };
 }
 
 async function readSlice(absPath, startOffset, endOffset) {
@@ -431,6 +476,13 @@ async function collectFromLocalOrWslSource({ source, cursors, force = false }) {
           }
         }
         const mtimeNs = mtimeNsBig.toString();
+        let nativeSig = "none";
+        let hasNativeDb = false;
+        if (item.tool === "agy" && item.nativeDbPath) {
+          const ns = await statNativeDbSignature(item.nativeDbPath);
+          nativeSig = ns.sig;
+          hasNativeDb = ns.exists;
+        }
 
         const relToolPath = path
           .relative(entry.homeRoot, item.absPath)
@@ -441,6 +493,8 @@ async function collectFromLocalOrWslSource({ source, cursors, force = false }) {
           relPath,
           mtimeNs,
           size,
+          nativeSig,
+          hasNativeDb,
         });
       } catch {
         /* file absent or disappeared */
@@ -452,8 +506,25 @@ async function collectFromLocalOrWslSource({ source, cursors, force = false }) {
     await mapLimit(statted, 16, async (item) => {
       const toolMeta = TOOLS[item.tool];
       const cursor = !force ? cursors.get(item.relPath) : null;
+      const pState = parseJsonState(cursor?.parserState);
+
+      // Force one-time rescan when parserState upgrades (e.g. Agy native DB steps cache,
+      // Kimi RequestIndex JSON state, Claude timing chain cache).
+      const parserUpgradeNeeded =
+        cursor &&
+        ((item.tool === "agy" && !pState?.steps) ||
+          (item.tool === "kimi" && !pState?.v) ||
+          (item.tool === "claude" && !pState?.timings));
+
+      const nativeSigChanged =
+        item.tool === "agy" &&
+        cursor &&
+        (pState?.nativeSig || "none") !== (item.nativeSig || "none");
+
       if (
         cursor &&
+        !parserUpgradeNeeded &&
+        !nativeSigChanged &&
         String(cursor.lastModifiedNs) === String(item.mtimeNs) &&
         cursor.fileSize === item.size
       ) {
@@ -479,6 +550,7 @@ async function collectFromLocalOrWslSource({ source, cursors, force = false }) {
       const canDelta =
         toolMeta.scanMode === "delta" &&
         cursor &&
+        !parserUpgradeNeeded &&
         cursor.byteOffset > 0 &&
         item.size >= cursor.byteOffset;
       const baseOffset = canDelta ? cursor.byteOffset : 0;
@@ -494,8 +566,18 @@ async function collectFromLocalOrWslSource({ source, cursors, force = false }) {
         size: item.size,
         mode,
         baseOffset,
+        transcriptBaseOffset: baseOffset,
+        enrichExisting: Boolean(parserUpgradeNeeded || nativeSigChanged || force),
         dataBuffer,
         cursor,
+        ...(item.tool === "agy"
+          ? {
+              nativeSig: item.nativeSig,
+              stageNativeSnapshot: item.hasNativeDb
+                ? () => stageSqliteSnapshot(item.nativeDbPath)
+                : null,
+            }
+          : {}),
       });
     });
   }

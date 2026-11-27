@@ -421,3 +421,181 @@ test("Kimi, DSH, OMP, Agy, Gemini, Copilot, CodeBuddy, ZCode, and OpenCode parse
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function pbVarint(v) {
+  let n = BigInt(v);
+  const out = [];
+  do {
+    let b = Number(n & 0x7fn);
+    n >>= 7n;
+    if (n > 0n) b |= 0x80;
+    out.push(b);
+  } while (n > 0n);
+  return Buffer.from(out);
+}
+
+function pbTag(fieldNo, wireType) {
+  return pbVarint((BigInt(fieldNo) << 3n) | BigInt(wireType));
+}
+
+function pbBytes(fieldNo, buf) {
+  return Buffer.concat([pbTag(fieldNo, 2), pbVarint(buf.length), buf]);
+}
+
+function pbStr(fieldNo, s) {
+  return pbBytes(fieldNo, Buffer.from(s, "utf8"));
+}
+
+function pbInt(fieldNo, v) {
+  return Buffer.concat([pbTag(fieldNo, 0), pbVarint(v)]);
+}
+
+function pbDuration(ms) {
+  const sec = Math.floor(ms / 1000);
+  const nanos = (ms % 1000) * 1_000_000;
+  return Buffer.concat([
+    sec ? pbInt(1, sec) : Buffer.alloc(0),
+    nanos ? pbInt(2, nanos) : Buffer.alloc(0),
+  ]);
+}
+
+function buildAgyNativeConvDb(dbPath, rows) {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB);
+    CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+  `);
+  const insStep = db.prepare(`INSERT OR REPLACE INTO steps (idx, step_type, metadata) VALUES (?, 15, ?)`);
+  const insGen = db.prepare(`INSERT OR REPLACE INTO gen_metadata (idx, data) VALUES (?, ?)`);
+  for (const r of rows) {
+    insStep.run(r.stepIndex, pbBytes(20, r.genIdx === 0 ? Buffer.alloc(0) : pbInt(3, r.genIdx)));
+    const inner = Buffer.concat([
+      pbBytes(11, pbDuration(r.ttftMs)),
+      pbBytes(12, pbDuration(r.streamMs)),
+      r.display ? pbStr(19, r.display) : Buffer.alloc(0),
+      r.modelId ? pbStr(21, r.modelId) : Buffer.alloc(0),
+    ]);
+    insGen.run(r.genIdx, pbBytes(1, inner));
+  }
+  db.close();
+}
+
+test("Agy native DB protobuf, Kimi RequestIndex, and Claude timing chains match CC Switch", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ccs-test-enrich-"));
+  try {
+    // 1. Antigravity companion conversations/<sid>.db resolves unknown + orchestrator aliases + latency/ttft
+    const convDbPath = path.join(tmpDir, "agy-native.db");
+    buildAgyNativeConvDb(convDbPath, [
+      { stepIndex: 10, genIdx: 0, ttftMs: 1450, streamMs: 3550, display: "Gemini 4 Neon (XHigh)", modelId: "" },
+      { stepIndex: 11, genIdx: 1, ttftMs: 900, streamMs: 2100, display: "Orchestrator", modelId: "gemini-4-hydrogen-high" },
+    ]);
+    const agyTranscript = [
+      JSON.stringify({ step_index: 10, type: "PLANNER_RESPONSE", status: "DONE", model: "unknown", input_tokens: 400, output_tokens: 120, cache_read_tokens: 1000, created_at: "2026-11-27T04:00:00Z" }),
+      JSON.stringify({ step_index: 11, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-pro-orchestrator-g1-pro", input_tokens: 300, output_tokens: 80, cache_read_tokens: 0, created_at: "2026-11-27T04:01:00Z" }),
+    ].join("\n") + "\n";
+
+    const ar1 = parseChangedFile(
+      {
+        tool: "agy",
+        relPath: "wsl/dora/.gemini/antigravity/brain/sess-agy-nat/.system_generated/logs/transcript_full.jsonl",
+        mode: "full",
+        baseOffset: 0,
+        mtimeNs: 0,
+        nativeSig: "100:200:0:0",
+        dataBuffer: Buffer.from(agyTranscript),
+        stageNativeSnapshot: () => ({ snapshotPath: convDbPath, cleanup: () => {} }),
+      },
+      CTX
+    );
+    assert.equal(ar1.records.length, 2);
+    assert.equal(ar1.records[0].model, "gemini-4-neon-xhigh");
+    assert.equal(ar1.records[0].latencyMs, 5000);
+    assert.equal(ar1.records[0].firstTokenMs, 1450);
+    assert.equal(ar1.records[1].model, "gemini-4-hydrogen-high");
+    assert.equal(ar1.records[1].latencyMs, 3000);
+    assert.equal(ar1.records[1].firstTokenMs, 900);
+
+    // Subsequent native DB update (transcript untouched, delta dataBuffer empty) emits enrichRecords
+    buildAgyNativeConvDb(convDbPath, [
+      { stepIndex: 10, genIdx: 0, ttftMs: 1450, streamMs: 4550, display: "Gemini 4 Neon (XHigh)", modelId: "" },
+    ]);
+    const ar2 = parseChangedFile(
+      {
+        tool: "agy",
+        relPath: "wsl/dora/.gemini/antigravity/brain/sess-agy-nat/.system_generated/logs/transcript_full.jsonl",
+        mode: "delta",
+        baseOffset: agyTranscript.length,
+        mtimeNs: 0,
+        nativeSig: "200:200:0:0",
+        dataBuffer: Buffer.alloc(0),
+        cursor: { lineOffset: 2, parserState: ar1.nextParserState },
+        stageNativeSnapshot: () => ({ snapshotPath: convDbPath, cleanup: () => {} }),
+      },
+      CTX
+    );
+    assert.equal(ar2.records.length, 0);
+    assert.equal(ar2.enrichRecords.length, 1);
+    assert.equal(ar2.enrichRecords[0].latencyMs, 6000);
+
+    // 2. Kimi RequestIndex (agent-loop agents/main/wire.jsonl: step.begin -> llm.request -> content.part -> step.end)
+    const kimiWire2 = [
+      JSON.stringify({ type: "context.append_loop_event", agentId: "main", time: 1795000000000, event: { type: "step.begin", uuid: "st-1", turnId: "t1", step: 1, messageId: "km-1" } }),
+      JSON.stringify({ type: "llm.request", agentId: "main", time: 1795000000100, turnStep: "t1.1", model: "kimi-code/k3-256k" }),
+      JSON.stringify({ type: "context.append_loop_event", agentId: "main", time: 1795000004100, event: { type: "content.part", stepUuid: "st-1", partType: "text" } }),
+      JSON.stringify({ type: "context.append_loop_event", agentId: "main", time: 1795000004100, event: { type: "step.end", uuid: "st-1", messageId: "km-1", llmFirstTokenLatencyMs: 1200, llmStreamDurationMs: 2800, usage: { inputOther: 500, output: 120, inputCacheRead: 2000, inputCacheCreation: 0 } } }),
+    ].join("\n") + "\n";
+    const kr = parseChangedFile(
+      {
+        tool: "kimi",
+        relPath: "wsl/dora/.kimi/sessions/w1/s1/agents/main/wire.jsonl",
+        mode: "full",
+        baseOffset: 0,
+        mtimeNs: 0,
+        dataBuffer: Buffer.from(kimiWire2),
+      },
+      CTX
+    );
+    assert.equal(kr.records.length, 1);
+    assert.equal(kr.records[0].model, "k3-256k");
+    assert.equal(kr.records[0].latencyMs, 4000);
+    assert.equal(kr.records[0].firstTokenMs, 1200);
+
+    // 3. Claude parent chain + thinkingDurationMs timing estimation
+    const claudeLines = [
+      JSON.stringify({ type: "user", uuid: "u-1", timestamp: "2026-11-27T04:00:00.000Z", sessionId: "cs-1" }),
+      JSON.stringify({
+        type: "assistant",
+        uuid: "a-1",
+        parentUuid: "u-1",
+        timestamp: "2026-11-27T04:00:03.200Z",
+        thinkingDurationMs: 1200,
+        sessionId: "cs-1",
+        requestId: "req-c1",
+        message: {
+          id: "msg-c1",
+          model: "claude-sonnet-4-6",
+          stop_reason: "end_turn",
+          content: [{ type: "thinking", thinking: "hmm" }, { type: "text", text: "ok" }],
+          usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        },
+      }),
+    ].join("\n") + "\n";
+    const cr = parseChangedFile(
+      {
+        tool: "claude",
+        relPath: "wsl/dora/.claude/projects/p/cs-1.jsonl",
+        mode: "full",
+        baseOffset: 0,
+        mtimeNs: 0,
+        dataBuffer: Buffer.from(claudeLines),
+        cursor: null,
+      },
+      CTX
+    );
+    assert.equal(cr.records.length, 1);
+    assert.equal(cr.records[0].latencyMs, 3200);
+    assert.equal(cr.records[0].firstTokenMs, 2000);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -168,13 +168,18 @@ async function runSyncPass({
 
         const parsedCandidates = [];
         const enrichCandidates = [];
+        const enrichOnExistingIds = new Set();
         const nextCursors = [];
 
         for (const fileDelta of collected.changedFiles) {
           try {
             const parsed = parseChangedFile(fileDelta, ctx);
             for (const rec of parsed.records) {
-              parsedCandidates.push(applyCosts(rec, catalog));
+              const costed = applyCosts(rec, catalog);
+              parsedCandidates.push(costed);
+              if (fileDelta.enrichExisting) {
+                enrichOnExistingIds.add(costed.requestId);
+              }
             }
             for (const rec of parsed.enrichRecords) {
               enrichCandidates.push(applyCosts(rec, catalog));
@@ -211,8 +216,14 @@ async function runSyncPass({
         for (const rec of batchRecords) {
           if (existingTombstones.has(rec.requestId)) {
             alreadySeenCount += 1;
+            if (enrichOnExistingIds.has(rec.requestId)) {
+              enrichCandidates.push(rec);
+            }
           } else {
             unseen.push(rec);
+            if (force && enrichOnExistingIds.has(rec.requestId)) {
+              enrichCandidates.push(rec);
+            }
           }
         }
 

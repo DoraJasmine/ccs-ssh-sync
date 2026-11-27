@@ -1,5 +1,7 @@
 # Dependencies
 node_modules/
+__pycache__/
+*.pyc
 
 # Machine-specific generated launcher (created by `node src/cli.js install`)
 scripts/launch-hidden.vbs

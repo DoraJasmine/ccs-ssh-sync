@@ -2,6 +2,7 @@
 
 const { DATA_SOURCE_REMOTE, formatRemoteProviderId } = require("../config");
 const { INPUT_TOKEN_SEMANTICS_FRESH } = require("../pricing");
+const { readAgyNativeGenerations } = require("../protobuf");
 const { nonNegInt, parseTimestampSec, splitCompleteLines } = require("../tools");
 
 function modelIdOf(display) {
@@ -17,13 +18,36 @@ function modelIdOf(display) {
     .join("-");
 }
 
+function isOrchestratorAlias(model) {
+  const id = modelIdOf(String(model || "").trim()).toLowerCase();
+  return (
+    id === "orchestrator-carbon" ||
+    id === "gemini-pro-orchestrator" ||
+    id === "orchestrator-argon" ||
+    id === "gemini-pro-orchestrator-argon" ||
+    id === "gemini-pro-orchestrator-g1-pro" ||
+    id === "orchestrator-neon" ||
+    id === "gemini-pro-orchestrator-neon"
+  );
+}
+
+function isUnresolvedWorkerTarget(model) {
+  const id = modelIdOf(String(model || "").trim()).toLowerCase();
+  return (
+    !id ||
+    id === "unknown" ||
+    isOrchestratorAlias(id) ||
+    id === "gemini-flash-worker-agy" ||
+    id === "gemini-flash"
+  );
+}
+
 function extractAgySessionId(relPath) {
   const norm = relPath.replace(/\\/g, "/");
   const idx = norm.indexOf("/brain/");
   if (idx >= 0) {
     const rest = norm.slice(idx + "/brain/".length);
     const parts = rest.split("/");
-    // Handle subagent nested dirs vs top-level brain/<sessionId>/.system_generated/logs
     const sysIdx = parts.indexOf(".system_generated");
     if (sysIdx > 0) return parts[sysIdx - 1];
     if (parts[0]) return parts[0];
@@ -32,20 +56,15 @@ function extractAgySessionId(relPath) {
 }
 
 /**
- * Antigravity (`agy` CLI & Desktop) transcript JSONL parser.
- * Reads `<root>/brain/<sid>[/<subagent>]/.system_generated/logs/transcript{_full,}.jsonl`.
+ * Antigravity (`agy` CLI, Desktop, & T3 Code ACP) transcript JSONL parser
+ * with companion `conversations/<sid>.db` native protobuf model & timing enrichment.
  */
 function parseAgyFile(fileDelta, ctx) {
-  const { lines, consumedBytes } = splitCompleteLines(fileDelta.dataBuffer);
-  if (lines.length === 0 && fileDelta.dataBuffer.length > 0) {
-    return {
-      records: [],
-      enrichRecords: [],
-      nextByteOffset: fileDelta.baseOffset,
-      nextLineOffset: fileDelta.cursor?.lineOffset || 0,
-      nextParserState: fileDelta.cursor?.parserState || null,
-    };
-  }
+  const dataBuf = fileDelta.dataBuffer || Buffer.alloc(0);
+  const { lines, consumedBytes } =
+    dataBuf.length > 0
+      ? splitCompleteLines(dataBuf)
+      : { lines: [], consumedBytes: 0 };
 
   let prevState = {};
   if (fileDelta.mode === "delta" && fileDelta.cursor?.parserState) {
@@ -55,16 +74,35 @@ function parseAgyFile(fileDelta, ctx) {
       prevState = {};
     }
   }
-  const seenSteps =
-    prevState.seen && typeof prevState.seen === "object" ? { ...prevState.seen } : {};
+  const stepCache =
+    prevState.steps && typeof prevState.steps === "object"
+      ? { ...prevState.steps }
+      : {};
+
+  // Read native generations from companion conversations/<sid>.db when available
+  let nativeMap = new Map();
+  if (typeof fileDelta.stageNativeSnapshot === "function") {
+    const staged = fileDelta.stageNativeSnapshot();
+    if (staged) {
+      try {
+        nativeMap = readAgyNativeGenerations(
+          staged.snapshotPath,
+          modelIdOf,
+          isUnresolvedWorkerTarget
+        );
+      } finally {
+        staged.cleanup();
+      }
+    }
+  }
 
   const sessionId = extractAgySessionId(fileDelta.relPath);
   const fileFallbackSec =
     fileDelta.mtimeNs > 0
-      ? Math.floor(fileDelta.mtimeNs / 1e9)
+      ? Math.floor(Number(fileDelta.mtimeNs) / 1e9)
       : Math.floor(Date.now() / 1000);
 
-  const byStep = new Map();
+  const newlyParsedSteps = new Map();
   for (const line of lines) {
     let row;
     try {
@@ -72,8 +110,9 @@ function parseAgyFile(fileDelta, ctx) {
     } catch {
       continue;
     }
-    if (!row || typeof row !== "object") continue;
-    if (row.type !== "PLANNER_RESPONSE") continue;
+    if (!row || typeof row !== "object" || row.type !== "PLANNER_RESPONSE") {
+      continue;
+    }
 
     const status = String(row.status || "").toUpperCase();
     const inputTokens = nonNegInt(row.input_tokens);
@@ -93,20 +132,69 @@ function parseAgyFile(fileDelta, ctx) {
     const stepIndex = row.step_index != null ? String(row.step_index) : null;
     if (!stepIndex) continue;
 
-    const rawModel =
+    const rawTranscriptModel =
       typeof row.model === "string" && row.model.trim()
         ? row.model.trim()
         : "unknown";
-    const model = modelIdOf(rawModel);
     const createdAt = parseTimestampSec(row.created_at, fileFallbackSec);
-    const latencyMs = nonNegInt(row.latency_ms);
-    const firstTokenMs =
-      row.first_token_ms != null ? nonNegInt(row.first_token_ms) : null;
-    const fp = `${model}|${inputTokens}|${outputTokens}|${cacheReadTokens}|${cacheCreationTokens}|${latencyMs}`;
 
-    byStep.set(stepIndex, {
-      stepIndex,
-      fp,
+    newlyParsedSteps.set(stepIndex, {
+      rawModel: rawTranscriptModel,
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheCreationTokens,
+      createdAt,
+      latencyMs: nonNegInt(row.latency_ms),
+      firstTokenMs:
+        row.first_token_ms != null ? nonNegInt(row.first_token_ms) : null,
+    });
+  }
+
+  // Merge newly parsed steps + any existing cached steps that might benefit from native DB update
+  const candidateSteps = new Map();
+  if (nativeMap.size > 0) {
+    for (const [stepIndex, cached] of Object.entries(stepCache)) {
+      if (!newlyParsedSteps.has(stepIndex) && nativeMap.has(stepIndex)) {
+        candidateSteps.set(stepIndex, cached);
+      }
+    }
+  }
+  for (const [stepIndex, val] of newlyParsedSteps.entries()) {
+    candidateSteps.set(stepIndex, val);
+  }
+
+  const records = [];
+  const enrichRecords = [];
+
+  for (const [stepIndex, base] of candidateSteps.entries()) {
+    const nat = nativeMap.get(stepIndex);
+    let finalRawModel = base.rawModel || "unknown";
+    if (nat?.model && isUnresolvedWorkerTarget(finalRawModel)) {
+      finalRawModel = nat.model;
+    } else if (nat?.model && finalRawModel.toLowerCase() === "unknown") {
+      finalRawModel = nat.model;
+    }
+    const model = modelIdOf(finalRawModel);
+    const requestModel = modelIdOf(
+      nat?.model && !isUnresolvedWorkerTarget(nat.model)
+        ? nat.model
+        : base.rawModel || model
+    );
+
+    const latencyMs =
+      nat?.latencyMs != null && nat.latencyMs > 0
+        ? nat.latencyMs
+        : base.latencyMs || 0;
+    const firstTokenMs =
+      nat?.firstTokenMs != null
+        ? nat.firstTokenMs
+        : base.firstTokenMs ?? null;
+
+    const fp = `${model}|${requestModel}|${base.inputTokens}|${base.outputTokens}|${base.cacheReadTokens}|${base.cacheCreationTokens}|${latencyMs}|${firstTokenMs ?? ""}`;
+    const prev = stepCache[stepIndex];
+
+    const record = {
       requestId: `remote:${ctx.source.id}:agy:agy:${sessionId}:${stepIndex}`,
       sourceId: ctx.source.id,
       providerId: formatRemoteProviderId(
@@ -116,53 +204,59 @@ function parseAgyFile(fileDelta, ctx) {
       ),
       appType: "agy",
       model,
-      requestModel: rawModel,
+      requestModel: requestModel || model,
       pricingModel: model,
-      inputTokens,
-      outputTokens,
-      cacheReadTokens,
-      cacheCreationTokens,
+      inputTokens: base.inputTokens,
+      outputTokens: base.outputTokens,
+      cacheReadTokens: base.cacheReadTokens,
+      cacheCreationTokens: base.cacheCreationTokens,
       cacheCreation1hTokens: 0,
       latencyMs,
       firstTokenMs,
-      durationMs: latencyMs > 0 ? latencyMs : null,
+      durationMs: null,
       statusCode: 200,
       errorMessage: null,
       sessionId,
       providerType: DATA_SOURCE_REMOTE,
       isStreaming: 1,
       costMultiplier: "1.0",
-      createdAt,
+      createdAt: base.createdAt,
       dataSource: DATA_SOURCE_REMOTE,
       inputTokenSemantics: INPUT_TOKEN_SEMANTICS_FRESH,
-    });
-  }
+    };
 
-  const records = [];
-  const enrichRecords = [];
-  for (const rec of byStep.values()) {
-    const prevFp = seenSteps[rec.stepIndex];
-    if (!prevFp) {
-      records.push(rec);
-      seenSteps[rec.stepIndex] = rec.fp;
-    } else if (prevFp !== rec.fp) {
-      enrichRecords.push(rec);
-      seenSteps[rec.stepIndex] = rec.fp;
+    if (!prev) {
+      records.push(record);
+    } else if (prev.fp !== fp) {
+      enrichRecords.push(record);
     }
+
+    stepCache[stepIndex] = {
+      ...base,
+      fp,
+    };
   }
 
-  const allKeys = Object.keys(seenSteps);
-  const trimmedSeen =
-    allKeys.length > 800
-      ? Object.fromEntries(allKeys.slice(-800).map((k) => [k, seenSteps[k]]))
-      : seenSteps;
+  // Retain lightweight step summaries (capped at 600 newest steps) so future
+  // native DB updates can retroactively enrich timing/model without re-transferring transcript JSONL.
+  const keys = Object.keys(stepCache);
+  const trimmedSteps =
+    keys.length > 600
+      ? Object.fromEntries(keys.slice(-600).map((k) => [k, stepCache[k]]))
+      : stepCache;
 
+  const baseTextOff = Number(fileDelta.transcriptBaseOffset ?? fileDelta.baseOffset ?? 0);
   return {
     records,
     enrichRecords,
-    nextByteOffset: fileDelta.baseOffset + consumedBytes,
-    nextLineOffset: (fileDelta.cursor?.lineOffset || 0) + lines.length,
-    nextParserState: JSON.stringify({ seen: trimmedSeen }),
+    nextByteOffset: baseTextOff + consumedBytes,
+    nextLineOffset:
+      (fileDelta.mode === "delta" ? fileDelta.cursor?.lineOffset || 0 : 0) +
+      lines.length,
+    nextParserState: JSON.stringify({
+      steps: trimmedSteps,
+      nativeSig: fileDelta.nativeSig || prevState.nativeSig || null,
+    }),
   };
 }
 

@@ -167,10 +167,22 @@ async function collectFromSshSource({ source, cursors, force = false, runCommand
   const cursorMap = {};
   if (!force) {
     for (const [relPath, c] of cursors.entries()) {
+      let pState = null;
+      if (c.parserState && c.parserState.startsWith("{")) {
+        try {
+          pState = JSON.parse(c.parserState);
+        } catch {
+          pState = null;
+        }
+      }
       cursorMap[relPath] = {
         fileSize: c.fileSize,
         lastModifiedNs: c.lastModifiedNs,
         byteOffset: c.byteOffset,
+        nativeSig: pState?.nativeSig || "none",
+        hasSteps: Boolean(pState?.steps),
+        hasKimiV2: Boolean(pState?.v),
+        hasClaudeTimings: Boolean(pState?.timings),
       };
     }
   }
@@ -264,6 +276,12 @@ function buildSshFileDelta(header, rawBuffer, cursors) {
       stageSnapshot: () => stageRemoteSqliteSnapshot(header.mode, rawBuffer),
     };
   }
+  let stageNativeSnapshot = null;
+  if (header.tool === "agy" && header.nativeGz) {
+    const natBuf = zlib.gunzipSync(Buffer.from(header.nativeGz, "base64"));
+    const natMode = header.nativeMode || "sqlite-single";
+    stageNativeSnapshot = () => stageRemoteSqliteSnapshot(natMode, natBuf);
+  }
   return {
     tool: header.tool,
     relPath: header.rel,
@@ -273,8 +291,13 @@ function buildSshFileDelta(header, rawBuffer, cursors) {
     size: Number(header.size || 0),
     mode: header.mode,
     baseOffset: Number(header.baseOffset || 0),
+    transcriptBaseOffset: Number(header.baseOffset || 0),
+    enrichExisting: Boolean(header.enrichExisting),
     dataBuffer: rawBuffer,
     cursor: prevCursor,
+    ...(header.tool === "agy"
+      ? { nativeSig: header.nativeSig || "none", stageNativeSnapshot }
+      : {}),
   };
 }
 
