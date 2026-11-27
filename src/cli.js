@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 "use strict";
 
+const { version: PKG_VERSION } = require("../package.json");
 const {
   ensureConfigFile,
   getPaths,
@@ -97,9 +98,19 @@ async function main() {
   const jsonOut = Boolean(flags.json);
 
   switch (command) {
+    case "version":
+    case "--version":
+    case "-v":
+      console.log(`ccs-ssh-sync v${PKG_VERSION}`);
+      return;
+
     case "help":
     case "--help":
     case "-h":
+      if (flags.version || flags.v) {
+        console.log(`ccs-ssh-sync v${PKG_VERSION}`);
+        return;
+      }
       printHelp();
       return;
 

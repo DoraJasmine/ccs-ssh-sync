@@ -1,30 +1,28 @@
 # 更新日志 (Changelog)
 
-本项目所有核心功能、解析器对齐及文档变更记录如下。
+本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范。
 
 ## [Unreleased]
 
-### 新增 (Added)
-- **一键自动识别与安装脚本**：新增 `install.cmd`、`install.ps1`、`scripts/install.js`、`src/auto-discover.js` 及 CLI 命令 `setup` / `discover` / `install --auto`。自动扫描本机 WSL 发行版及 `~/.ssh/config`（含 `Include` 与可选 `known_hosts`），并发验证 `BatchMode=yes` 免密连通性与远端 `python3`/`node` 运行时，自动跳过代码托管别名和回环 WSL 重复源，完成配置合入、开机自启与首次同步。
+## [0.1.0] - 2026-11-27
 
-### 文档 (Documentation)
-- 重构 `README.md` 阅读结构（效果展示 → 核心功能 → 支持矩阵 → 快速开始 → 原理解析 → 文档与维护）。
-- 将实机多源合并效果截图纳入 [docs/assets/ccswitch-wsl-sync-preview.png](docs/assets/ccswitch-wsl-sync-preview.png)。
-- 配齐开源与维护文档：[架构说明](docs/ARCHITECTURE.md)、[配置指南](docs/CONFIGURATION.md)、[问题排查](docs/TROUBLESHOOTING.md)、[贡献指南](CONTRIBUTING.md) 与 GitHub Issue 模板。
+首个公开发布版本，面向 Windows 版 [CC Switch](https://github.com/farion1231/cc-switch) 提供外置多主机用量增量同步插件。
 
-## [1.0.1] - 2026-11-27 (`4feb005`)
+### 核心功能 (Features)
+- **免部署 SSH 远端增量拉取（`type: "ssh"`）**：单次 SSH 往返增量采集（`ssh-probe.py` 优先，`ssh-probe.js` 回退），支持分块 gzip 流与每轮流量上限（`maxBytesPerTick`）连续追平，并支持 `sqlite3.backup()` / `-wal`+`-shm` 并发一致性快照。
+- **本机 WSL 零配置自动发现（`type: "wsl"`）**：通过注册表 `Lxss` 与 `wsl -l -q --running` 扫描运行中发行版，默认不唤醒已停止 VM。
+- **自定义目录支持（`type: "dir"`）**：共享同一增量引擎与防重账本。
+- **一键自动安装与主机识别**：新增 [install.cmd](install.cmd)、[install.ps1](install.ps1)、[scripts/install.js](scripts/install.js)、[src/auto-discover.js](src/auto-discover.js) 及 CLI 子命令 `discover` / `setup` / `install --auto`，自动发现本机 WSL 与 `~/.ssh/config`（支持 `Include` 与可选 `known_hosts`）主机、探测 `BatchMode` 免密连通性与远端运行时、自动过滤代码托管别名及本机回环 WSL 重复源。
+- **CC Switch 更新持久生效**：外置运行、动态读取 `PRAGMA table_info(proxy_request_logs)` 与 `PRAGMA user_version`、独立维护侧车状态库 `remote-sync-state.db`（游标 + 防复活 Tombstone 账本）、通过 `wscript.exe` + `HKCU\...\Run` 静默开机自启；支持 `reset --yes` 先创建 `VACUUM INTO` 备份再仅删除 `remote_sync` 行。
 
-### 新增与对齐 (Added / Changed)
-- **Antigravity 原生延迟与模型解析**：新增零依赖 Protobuf 解码器 [src/protobuf.js](src/protobuf.js)，解析配套 `conversations/<sid>.db` 中的 `steps` 与 `gen_metadata`，准确提取 `latency_ms`、`first_token_ms` 及真实模型 ID，并适配 T3 Code ACP 会话路径。
-- **Kimi `RequestIndex` 完整状态机**：关联 `step.begin`、`llm.request`、`content.part`、`tool.call` 与 `step.end`，解决 `agent-loop` 未知模型问题并用 `completedMs` 对齐批提交耗时。
-- **Claude 耗时链与深层工作流**：补全父链 / `api-request` / `thinkingDurationMs` 延迟估算，并将 `.claude/projects` 遍历深度扩展到 6 层（覆盖 `subagents/workflows/wf_*/*.jsonl`）。
-- **历史行就地二次富化与升级感知**：扩展 `CcSwitchDb.enrichExistingRequests` 与 `sync-engine.js`，支持根据游标版本标记（`steps`、`timings`、`v`）与伴随库签名变化自动回填已有 `remote_sync` 明细而不重复导入或复活已剪枝行。
-- 补充针对 Protobuf 解码、Kimi/Claude 耗时及升级回填的单元与集成测试（9/9 通过），并将 `__pycache__/` 与 `*.pyc` 加入 `.gitignore`。
+### 解析器与采集对齐 (Parsers & Collectors)
+- 支持 12 类 AI 编程工具：`claude`、`codex`、`kimi`、`dsh`、`omp`、`pi`、`agy`（含 T3 Code ACP）、`zcode`、`opencode`、`gemini`、`copilot`、`codebuddy`。
+- 对齐 CC Switch 原生统计细节：
+  - **Antigravity**：新增零依赖 Protobuf 解码器 [src/protobuf.js](src/protobuf.js)，解析配套 `conversations/<sid>.db` 的 `steps` 与 `gen_metadata`，还原真实模型、`orchestrator` 别名、`latency_ms` 与 `first_token_ms`，支持伴随库变更触发就地二次富化。
+  - **Kimi Code**：移植 `RequestIndex` 状态机（`step.begin`、`llm.request`、`content.part`、`tool.call`、`step.end`）与 `completedMs`。
+  - **Claude Code**：支持父链/`api-request`/`thinkingDurationMs` 耗时推算与深度 6 工作流（`subagents/workflows/wf_*/*.jsonl`）发现。
+  - **DeepSeek Harness / Codex / Pricing**：内置 RFC 8878 分帧 Zstd 边界扫描流解压（[src/zstd-frames.js](src/zstd-frames.js)）、心跳去重以及基于用户实时 `model_pricing` 表的 `BigInt` 固定小数计费引擎（[src/pricing.js](src/pricing.js)）。
 
-## [1.0.0] - 2026-11-27 (`14a33ae`)
-
-### 初始发布 (Initial Release)
-- 实现面向 CC Switch 的外置多主机增量同步插件 `ccs-ssh-sync`。
-- 支持 `ssh`（单次往返增量 + `python3` / `node` 双端探针）、`wsl`（Lxss + `\\wsl.localhost` 自动发现）与 `dir` 三类数据源。
-- 覆盖 12 类 AI 编程工具会话与 SQLite 日志收集，对齐 CC Switch `model_pricing` 固定小数核算与 3 种输入 Token 语义。
-- 提供纯内置分帧 Zstd 解压器（`src/zstd-frames.js`）、独立侧车防重与游标账本（`remote-sync-state.db`）、动态 Schema 适配（`PRAGMA table_info`）与 Windows 隐藏自启守护进程（`HKCU Run` + `wscript.exe`）。
+### 文档与测试 (Documentation & Tests)
+- 重构 [README.md](README.md)（含实机效果图 [ccswitch-wsl-sync-preview.png](docs/assets/ccswitch-wsl-sync-preview.png)）并配齐 [架构说明](docs/ARCHITECTURE.md)、[配置指南](docs/CONFIGURATION.md)、[排查手册](docs/TROUBLESHOOTING.md)、[贡献指南](CONTRIBUTING.md) 与 GitHub Issue/PR 模板。
+- 提供基于 `node:test` 的 13 项自动化测试（定价、Zstd 分帧、Protobuf/RequestIndex/父链耗时解析、增量游标升级富化、Schema 升级韧性、自动发现与防重）。
