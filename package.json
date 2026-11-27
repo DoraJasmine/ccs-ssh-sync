@@ -1,0 +1,40 @@
+{
+  "name": "ccs-ssh-sync",
+  "version": "1.0.0",
+  "description": "Agentless SSH host & WSL incremental usage sync plugin for CC Switch (survives cc-switch updates)",
+  "type": "commonjs",
+  "main": "src/sync-engine.js",
+  "bin": {
+    "ccs-ssh-sync": "src/cli.js"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "sync": "node src/cli.js sync",
+    "status": "node src/cli.js status",
+    "daemon": "node src/cli.js daemon",
+    "install-autostart": "node src/cli.js install",
+    "uninstall-autostart": "node src/cli.js uninstall",
+    "test": "node --test test/*.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+ssh://git@github.com/DoraJasmine/ccs-ssh-sync.git"
+  },
+  "homepage": "https://github.com/DoraJasmine/ccs-ssh-sync#readme",
+  "bugs": {
+    "url": "https://github.com/DoraJasmine/ccs-ssh-sync/issues"
+  },
+  "keywords": [
+    "cc-switch",
+    "ssh",
+    "wsl",
+    "usage-sync",
+    "ai-coding",
+    "codex",
+    "claude-code"
+  ],
+  "author": "DoraJasmine",
+  "license": "MIT"
+}

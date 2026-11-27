@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# Machine-specific generated launcher (created by `node src/cli.js install`)
+scripts/launch-hidden.vbs
+
+# Runtime state, databases, and logs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.pid
+*.log
+logs/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
