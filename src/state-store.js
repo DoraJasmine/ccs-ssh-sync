@@ -259,6 +259,24 @@ class StateStore {
     return Number(row?.cnt || 0);
   }
 
+  getMetaValue(key) {
+    const row = this.db.prepare(`SELECT value FROM meta WHERE key = ?`).get(key);
+    return row ? row.value : null;
+  }
+
+  setMetaValue(key, value) {
+    this.db
+      .prepare(
+        `INSERT INTO meta (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`
+      )
+      .run(key, String(value));
+  }
+
+  clearMetaValue(key) {
+    this.db.prepare("DELETE FROM meta WHERE key = ?").run(key);
+  }
+
   clearSource(sourceId) {
     this.db.exec("BEGIN IMMEDIATE");
     try {

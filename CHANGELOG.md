@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **与 DoraMonitor 桥接共存（时间水位线增量续写）**：`proxy_request_logs` 中 `data_source='dora_bridge'` 行的每工具 `MAX(created_at)` 定义续写起点——位于水位线之前（含）的本插件记录视为已写入，按请求跳过；水位线单调持久于 sidecar meta（`dora_bridge_skip_watermarks`），30 天归档剪枝不回退；边界请求（+120s 内）按使用指纹（app + 归一化模型 + tokens + ±10s 时间容差）核对去重，吸收两个项目时间戳来源差异。可与 DoraMonitor 的 CC Switch 桥接随时双向切换，无需 reset 数据。
+- `node src/cli.js status` 显示各工具水位线；`node src/cli.js dora-watermark-reset` 在对方数据被手工清理后重置。
+
 ## [0.1.0] - 2026-11-27
 
 首个公开发布版本，面向 Windows 版 [CC Switch](https://github.com/farion1231/cc-switch) 提供外置多主机用量增量同步插件。

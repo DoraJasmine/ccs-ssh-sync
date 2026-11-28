@@ -159,6 +159,7 @@ async function main() {
       const sourceStates = state.getAllSourceStates();
       const receipts = state.getSyncedCount();
       const cursors = state.getCursorCount();
+      const doraWatermarks = loadDoraSkipWatermarks(state);
       state.close();
 
       let dbInfo = null;
@@ -183,7 +184,7 @@ async function main() {
           ...s,
           runtime: sourceStates.find((st) => st.source_id === s.id) || null,
         })),
-        sidecar: { receipts, cursors },
+        sidecar: { receipts, cursors, doraWatermarks },
         ccSwitchDb: dbInfo,
       };
 
@@ -198,6 +199,11 @@ async function main() {
         console.log(`  Auto-Start  : ${autoStart ? "INSTALLED (HKCU Run)" : "NOT INSTALLED"}`);
         console.log(`  Poll Rate   : ${cfg.pollIntervalMs}ms`);
         console.log(`  Sidecar     : ${receipts} synced receipts, ${cursors} file cursors`);
+        const wmCount = Object.keys(doraWatermarks).length;
+        if (wmCount) {
+          const latest = Object.entries(doraWatermarks).map(([app, sec]) => `${app} @ ${new Date(sec * 1000).toISOString()}`).join(", ");
+          console.log(`  Dora Coexist: resuming after ${latest} (request-level dedup with DoraMonitor bridge)`);
+        }
         console.log(`Sources (${cfg.sources.length}):`);
         for (const s of cfg.sources) {
           const st = sourceStates.find((x) => x.source_id === s.id);
@@ -214,6 +220,15 @@ async function main() {
           }
         }
       }
+      return;
+    }
+
+    case "dora-watermark-reset": {
+      const state = new StateStore();
+      const wms = loadDoraSkipWatermarks(state);
+      state.clearMetaValue("dora_bridge_skip_watermarks");
+      state.close();
+      console.log(`Cleared DoraMonitor bridge watermarks (had ${Object.keys(wms).length} apps). If bridge data still exists, the next sync re-learns it.`);
       return;
     }
 

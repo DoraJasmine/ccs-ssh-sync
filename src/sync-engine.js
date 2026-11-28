@@ -8,6 +8,7 @@ const { parseChangedFile } = require("./parsers");
 const { collectFromLocalOrWslSource } = require("./sources/local-wsl");
 const { collectFromSshSource } = require("./sources/ssh");
 const { StateStore } = require("./state-store");
+const { cleanModelIdForPricing } = require("./pricing");
 
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
 
@@ -75,6 +76,101 @@ function reconcileIfCcSwitchReset(ccDb, stateStore, config, logPath) {
 }
 
 /**
+ * Cross-writer coexistence with DoraMonitor's CC Switch bridge: requests at
+ * or before the bridge's per-app watermark (`MAX(created_at)` of
+ * `data_source = 'dora_bridge'` rows) are already written — skip them and
+ * resume incrementally, so the two writers can be switched back and forth
+ * without double counting or data resets. The watermark map is a monotonic
+ * union persisted in the sidecar meta table — CC Switch's 30-day rollup
+ * pruning of dora_bridge rows never regresses it. Boundary requests (just
+ * after the watermark) get a usage-fingerprint check to absorb timestamp
+ * source differences between the two projects.
+ */
+const DORA_SKIP_WATERMARKS_META_KEY = "dora_bridge_skip_watermarks";
+const DORA_FINGERPRINT_TIME_TOLERANCE_SEC = 10;
+const DORA_BOUNDARY_CHECK_WINDOW_SEC = 120;
+
+function readDoraBridgeWatermarks(ccDb) {
+  const out = {};
+  try {
+    const rows = ccDb.db
+      .prepare(
+        `SELECT app_type, MAX(created_at) AS mx FROM proxy_request_logs
+         WHERE data_source = 'dora_bridge' AND created_at > 0 GROUP BY app_type`
+      )
+      .all();
+    for (const r of rows) {
+      const v = Number(r && r.mx) || 0;
+      if (v > 0 && r.app_type) out[String(r.app_type)] = v;
+    }
+  } catch {
+    /* best effort */
+  }
+  return out;
+}
+
+function loadDoraSkipWatermarks(stateStore) {
+  try {
+    const raw = stateStore.getMetaValue(DORA_SKIP_WATERMARKS_META_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function mergeWatermarks(stored, live) {
+  const out = { ...(stored || {}) };
+  let changed = false;
+  for (const [app, sec] of Object.entries(live || {})) {
+    const n = Math.floor(Number(sec) || 0);
+    if (n > 0 && n > (Number(out[app]) || 0)) {
+      out[app] = n;
+      changed = true;
+    }
+  }
+  return changed ? out : stored || out;
+}
+
+function usageFingerprintKey(appType, model, i, o, cr, cc) {
+  return [
+    String(appType || ""),
+    cleanModelIdForPricing(model),
+    Math.max(0, Math.trunc(Number(i) || 0)),
+    Math.max(0, Math.trunc(Number(o) || 0)),
+    Math.max(0, Math.trunc(Number(cr) || 0)),
+    Math.max(0, Math.trunc(Number(cc) || 0)),
+  ].join("\u0000");
+}
+
+function readDoraBoundaryFingerprints(ccDb, sinceSec) {
+  const map = new Map();
+  try {
+    const rows = ccDb.db
+      .prepare(
+        `SELECT app_type, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, created_at
+         FROM proxy_request_logs WHERE data_source = 'dora_bridge' AND created_at >= ?`
+      )
+      .all(Math.max(0, Math.floor(sinceSec)));
+    for (const r of rows) {
+      const key = usageFingerprintKey(r.app_type, r.model, r.input_tokens, r.output_tokens, r.cache_read_tokens, r.cache_creation_tokens);
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(Number(r.created_at) || 0);
+    }
+  } catch {
+    /* best effort */
+  }
+  return map;
+}
+
+function fingerprintMatched(map, key, createdAt) {
+  const times = map.get(key);
+  if (!times) return false;
+  const t = Math.trunc(Number(createdAt) || 0);
+  return times.some((x) => Math.abs(x - t) <= DORA_FINGERPRINT_TIME_TOLERANCE_SEC);
+}
+
+/**
  * Run one complete incremental sync pass across configured sources (WSL, SSH, Dir).
  */
 async function runSyncPass({
@@ -100,6 +196,17 @@ async function runSyncPass({
       logPath
     );
     const catalog = ccDb.loadPricingCatalog();
+
+    const liveWatermarks = readDoraBridgeWatermarks(ccDb);
+    const storedWatermarks = loadDoraSkipWatermarks(stateStore);
+    const skipWatermarks = mergeWatermarks(storedWatermarks, liveWatermarks);
+    if (skipWatermarks !== storedWatermarks) {
+      stateStore.setMetaValue(DORA_SKIP_WATERMARKS_META_KEY, JSON.stringify(skipWatermarks));
+    }
+    const wmValues = Object.values(skipWatermarks);
+    const minWm = wmValues.length ? Math.min(...wmValues) : 0;
+    const boundaryFingerprints = minWm > 0 ? readDoraBoundaryFingerprints(ccDb, minWm - 300) : new Map();
+    let totalOtherWriterSkipped = 0;
 
     let targets = config.sources.filter((s) =>
       sourceId ? s.id === sourceId : s.enabled !== false
@@ -205,7 +312,32 @@ async function runSyncPass({
         for (const rec of parsedCandidates) {
           uniqueMap.set(rec.requestId, rec);
         }
-        const batchRecords = Array.from(uniqueMap.values());
+        // Time-level resume: records at/before the per-app watermark are
+        // already written by the DoraMonitor bridge; boundary records (just
+        // after) are fingerprint-checked against its rows.
+        const batchRecords = [];
+        let otherWriterSkipped = 0;
+        for (const rec of Array.from(uniqueMap.values())) {
+          const wm = Number(skipWatermarks[rec.appType]) || 0;
+          if (wm > 0 && Number(rec.createdAt) <= wm) {
+            otherWriterSkipped += 1;
+            continue;
+          }
+          if (
+            wm > 0 &&
+            Number(rec.createdAt) <= wm + DORA_BOUNDARY_CHECK_WINDOW_SEC &&
+            fingerprintMatched(
+              boundaryFingerprints,
+              usageFingerprintKey(rec.appType, rec.model, rec.inputTokens, rec.outputTokens, rec.cacheReadTokens, rec.cacheCreationTokens),
+              rec.createdAt
+            )
+          ) {
+            otherWriterSkipped += 1;
+            continue;
+          }
+          batchRecords.push(rec);
+        }
+        totalOtherWriterSkipped += otherWriterSkipped;
 
         const existingTombstones = force
           ? new Set()
@@ -241,6 +373,7 @@ async function runSyncPass({
         resultEntry.imported = inserted;
         resultEntry.enriched = enriched;
         resultEntry.skipped = alreadySeenCount + ignored;
+        resultEntry.otherWriterSkipped = otherWriterSkipped;
         totalImported += inserted;
         totalEnriched += enriched;
 
@@ -290,6 +423,7 @@ async function runSyncPass({
       totalImported,
       totalEnriched,
       totalFilesScanned,
+      totalOtherWriterSkipped,
       sources: perSource,
     };
   } finally {
